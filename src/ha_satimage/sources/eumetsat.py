@@ -24,6 +24,35 @@ logger = logging.getLogger(__name__)
 SEARCH_WINDOW = timedelta(hours=2)
 
 
+# eumdac sends its HTTP requests without a timeout: a request the server never
+# answers blocks the download thread - and the cache lock it holds - forever.
+# Seconds: connect, read (longest pause between received bytes).
+REQUEST_TIMEOUT = (30, 120)
+
+
+def load_eumdac():
+    """Import eumdac (expensive, only when needed) with a timeout on every request."""
+    import eumdac
+
+    try:
+        from eumdac import request as eumdac_request
+    except ImportError:  # test doubles without the request module
+        return eumdac
+    original = getattr(eumdac_request, "_request", None)
+    if original is None:
+        logger.warning("eumdac %s has no request hook; requests run without timeout",
+                       getattr(eumdac, "__version__", "?"))
+    elif not getattr(original, "_ha_satimage_timeout", False):
+
+        def _request(method, url, *args, **kwargs):
+            kwargs.setdefault("timeout", REQUEST_TIMEOUT)
+            return original(method, url, *args, **kwargs)
+
+        _request._ha_satimage_timeout = True
+        eumdac_request._request = _request
+    return eumdac
+
+
 class DataStoreError(Exception):
     """Error accessing the Data Store (auth, search, download)."""
 
@@ -63,7 +92,7 @@ class ProductCache:
             raise DataStoreError(
                 "No EUMETSAT credentials configured (web UI or environment variables)"
             )
-        import eumdac  # expensive import, only load when actually needed
+        eumdac = load_eumdac()
 
         with self._lock:
             try:

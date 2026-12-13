@@ -31,6 +31,7 @@ from ha_satimage.config import (
     EumetsatCredentials,
     RegionConfig,
 )
+from ha_satimage.sources.eumetsat import load_eumdac
 
 logger = logging.getLogger(__name__)
 
@@ -269,7 +270,7 @@ class FciArchive:
             raise ArchiveError(
                 "No EUMETSAT credentials configured (web UI or environment variables)"
             )
-        import eumdac  # expensive import, only load when actually needed
+        eumdac = load_eumdac()
 
         with self._lock:
             try:
