@@ -53,8 +53,12 @@ title) so old issues keep their links.
 - **Solution:** if it persists: check the key in the web UI (re-enter
   consumer key/secret), check <https://uns.eumetsat.int/> for outages and
   `curl -sI https://api.eumetsat.int` on the host. A `401` means the key must
-  be regenerated.
-- **Fixed in:** —
+  be regenerated. A `Read timed out`/`Connect timeout` means the Data Store
+  did not answer within `REQUEST_TIMEOUT` (`sources/eumetsat.py`); the next
+  cycle retries. Before 1.14.2 such a request blocked forever: no new frames,
+  no error, only the warning `_tick_download … maximum number of running
+  instances reached` every 20 s — restart the container on older versions.
+- **Fixed in:** — (hanging requests: 1.14.2)
 
 ## PS-003: No product in the collection
 

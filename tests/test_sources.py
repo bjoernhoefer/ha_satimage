@@ -759,3 +759,38 @@ def test_parallel_archive_renders_use_their_budget_share_without_the_global_lock
         assert not thread.is_alive(), "parallel render waited for the global lock"
     assert seen == [123]
     assert satpy_render._effective_budget() == satpy_render.memory_budget_bytes()
+
+
+def test_eumdac_requests_time_out_instead_of_blocking_downloads(monkeypatch):
+    """eumdac sets no timeout: an unanswered token request blocked every download for days."""
+    import socket
+
+    from ha_satimage.sources import eumetsat
+
+    eumdac_request = pytest.importorskip("eumdac.request")
+    monkeypatch.setattr(eumdac_request, "_request", eumdac_request._request)
+    monkeypatch.setattr(eumetsat, "REQUEST_TIMEOUT", (1, 1))
+    eumetsat.load_eumdac()
+    patched = eumdac_request._request
+    eumetsat.load_eumdac()
+    assert eumdac_request._request is patched
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen()  # accepts the connection, never answers
+    outcome: list[BaseException] = []
+
+    def token_request() -> None:
+        try:
+            eumdac_request.post(f"http://127.0.0.1:{server.getsockname()[1]}/token", max_retries=0)
+        except BaseException as exc:  # noqa: BLE001 - recorded for the assertion
+            outcome.append(exc)
+
+    worker = threading.Thread(target=token_request, daemon=True)
+    try:
+        worker.start()
+        worker.join(15)
+    finally:
+        server.close()
+    assert not worker.is_alive(), "Data Store request without timeout blocked"
+    assert outcome and "timed out" in str(outcome[0]).lower()

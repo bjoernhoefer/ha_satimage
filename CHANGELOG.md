@@ -3,6 +3,16 @@
 All notable changes to this project are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/).
 
+## [1.14.2] — 2026-12-13
+
+### Fixed
+
+- EUMETSAT Data Store requests (token, search, download) now time out
+  (30 s connect, 120 s read). eumdac sets no timeout, so one unanswered
+  token request blocked every download — and with it all new images — for
+  days without logging an error. A timeout is now logged as a failed
+  download and retried at the next cycle.
+
 ## [1.14.1] — 2026-11-24
 
 ### Fixed
