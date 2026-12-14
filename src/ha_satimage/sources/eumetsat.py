@@ -9,12 +9,14 @@ the key lever for data volume.
 from __future__ import annotations
 
 import logging
+import json
 import shutil
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from ha_satimage.atomic import write_text_atomic
 from ha_satimage.config import EumetsatCredentials
 
 logger = logging.getLogger(__name__)
@@ -51,7 +53,38 @@ class ProductCache:
     def cached(self, collection_id: str) -> Product | None:
         """Most recently downloaded product, without querying the Data Store."""
         product = self._current.get(collection_id)
-        return product if product is not None and product.path.exists() else None
+        if product is not None and product.path.exists():
+            return product
+        target_dir = self._cache_dir / _safe_name(collection_id)
+        try:
+            metadata = json.loads(
+                (target_dir / "current.json").read_text(encoding="utf-8")
+            )
+            filename = metadata["filename"]
+            if not isinstance(filename, str) or Path(filename).name != filename:
+                return None
+            product = Product(
+                metadata["product_id"],
+                _as_utc(datetime.fromisoformat(metadata["sensing_end"])),
+                target_dir / filename,
+            )
+            if product.path.exists():
+                self._current[collection_id] = product
+                return product
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
+
+    def _remember(self, collection_id: str, product: Product) -> None:
+        self._current[collection_id] = product
+        write_text_atomic(
+            self._cache_dir / _safe_name(collection_id) / "current.json",
+            json.dumps({
+                "product_id": product.product_id,
+                "sensing_end": product.sensing_end.isoformat(),
+                "filename": product.path.name,
+            }),
+        )
 
     def latest(
         self,
@@ -66,6 +99,7 @@ class ProductCache:
         import eumdac  # expensive import, only load when actually needed
 
         with self._lock:
+            previous = self.cached(collection_id)
             try:
                 token = eumdac.AccessToken(
                     (credentials.consumer_key, credentials.consumer_secret)
@@ -91,7 +125,7 @@ class ProductCache:
             target = target_dir / f"{product_id}{entry_suffix}"
             product = Product(product_id, _as_utc(newest.sensing_end), target)
             if target.exists():
-                self._current[collection_id] = product
+                self._remember(collection_id, product)
                 return product
 
             entry = next((e for e in newest.entries if e.endswith(entry_suffix)), None)
@@ -112,12 +146,11 @@ class ProductCache:
 
             # Keep only the newest and the previous product: a render that is
             # currently running may still be reading the previous one.
-            previous = self._current.get(collection_id)
             keep = {target, previous.path if previous else None}
             for old in target_dir.iterdir():
-                if old not in keep:
+                if old.name != "current.json" and old not in keep:
                     old.unlink(missing_ok=True)
-            self._current[collection_id] = product
+            self._remember(collection_id, product)
             return product
 
 

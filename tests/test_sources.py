@@ -104,11 +104,16 @@ def test_product_cache_downloads_once_and_keeps_only_latest(tmp_path, monkeypatc
     assert latest.product_id == "MSG4-B"
     assert cache.cached("EO:EUM:DAT:MSG:MSG15-RSS") == latest
     # Previous product is kept for a render that may still be running.
-    assert sorted(p.name for p in latest.path.parent.iterdir()) == ["MSG4-A.nat", "MSG4-B.nat"]
+    assert sorted(p.name for p in latest.path.parent.glob("*.nat")) == [
+        "MSG4-A.nat", "MSG4-B.nat",
+    ]
+    assert ProductCache(tmp_path).cached("EO:EUM:DAT:MSG:MSG15-RSS") == latest
 
     products.insert(0, FakeProduct("MSG4-C", SENSING + timedelta(minutes=10), b"third"))
     third = cache.latest("EO:EUM:DAT:MSG:MSG15-RSS", CREDS, ".nat")
-    assert sorted(p.name for p in third.path.parent.iterdir()) == ["MSG4-B.nat", "MSG4-C.nat"]
+    assert sorted(p.name for p in third.path.parent.glob("*.nat")) == [
+        "MSG4-B.nat", "MSG4-C.nat",
+    ]
     assert cache.cached("andere-collection") is None
 
 
@@ -148,7 +153,7 @@ class StubCache:
         self.product = product
         self.error = error
         self.latest_calls = 0
-        self.local: Product | None = None
+        self.local: Product | None = product
 
     def latest(self, collection_id, credentials, suffix):
         self.latest_calls += 1
@@ -219,11 +224,11 @@ def test_europe_overview_passes_extent_for_every_msg_variant(tmp_path, monkeypat
     assert (render.width, render.height) == (1400, 1280)
 
 
-def test_msg_seviri_maps_errors_to_render_error(tmp_path, monkeypatch, config):
+def test_msg_seviri_requires_locally_downloaded_product(tmp_path, monkeypatch, config):
     monkeypatch.setattr(
         sources, "_product_cache", lambda: StubCache(error=DataStoreError("broken"))
     )
-    with pytest.raises(RenderError, match="broken"):
+    with pytest.raises(RenderError, match="No locally downloaded product"):
         MsgSeviriSource().render(config.regions[0], config, None)
 
 
@@ -692,6 +697,90 @@ def test_download_follows_cycle_and_triggers_renders_only_for_new_data(tmp_path,
 
     # Disabled source: no download.
     assert scheduler.download("msg_seviri_0deg") is False
+
+
+def test_download_timeout_releases_source_for_next_attempt(tmp_path, monkeypatch):
+    store = ConfigStore(tmp_path / "config.yaml")
+    scheduler = RenderScheduler(store, BufferManager(tmp_path / "frames"), StatusStore())
+    source = FetchSource(datetime.now(timezone.utc))
+
+    def timeout(entry, config):
+        raise RenderError("Download of source msg_seviri timed out after 1s")
+
+    source.fetch_bounded = timeout
+    monkeypatch.setattr("ha_satimage.scheduler.get_source", lambda name: source)
+
+    assert scheduler.download("msg_seviri") is False
+    state = scheduler._downloads["msg_seviri"]
+    assert state.running_since is None
+    assert "timed out" in state.last_error
+    assert state.last_error_at is not None
+    assert state.last_finished_at is not None
+
+    source.fetch_bounded = lambda entry, config: source.sensing
+    assert scheduler.download("msg_seviri") is True
+    assert state.consecutive_errors == 0
+    assert state.last_error is None and state.last_error_at is None
+    assert scheduler.diagnostics()["downloads"]["msg_seviri"]["running_since"] is None
+
+
+def test_overlapping_download_does_not_wait_on_source(tmp_path, monkeypatch):
+    store = ConfigStore(tmp_path / "config.yaml")
+    scheduler = RenderScheduler(store, BufferManager(tmp_path / "frames"), StatusStore())
+    source = FetchSource(datetime.now(timezone.utc))
+    monkeypatch.setattr("ha_satimage.scheduler.get_source", lambda name: source)
+    with scheduler._download_guards.setdefault("msg_seviri", threading.Lock()):
+        started = time.monotonic()
+        assert scheduler.download("msg_seviri") is False
+        assert time.monotonic() - started < 1
+    assert source.fetches == 0
+    assert scheduler.download("msg_seviri") is True
+    assert source.fetches == 1
+
+
+def test_source_health_reports_stale_after_cycle_limit(tmp_path, monkeypatch):
+    store = ConfigStore(tmp_path / "config.yaml")
+    config = store.get().model_copy(deep=True)
+    next(entry for entry in config.sources.catalog if entry.id == "mtg_fci").enabled = True
+    store.update(config)
+    scheduler = RenderScheduler(store, BufferManager(tmp_path / "frames"), StatusStore())
+    source = FetchSource(datetime.now(timezone.utc) - timedelta(hours=1))
+    monkeypatch.setattr("ha_satimage.scheduler.get_source", lambda name: source)
+
+    assert scheduler.download("msg_seviri") is True
+    state = scheduler._downloads["msg_seviri"]
+    state.last_sensing = datetime.now(timezone.utc) - timedelta(minutes=16)
+    status = scheduler.download_status()["msg_seviri"]
+    assert status["stale"] is True and status["health"] == "stale"
+    assert status["stale_after_seconds"] == 15 * 60
+    assert "No source progress" in status["stale_reason"]
+    assert scheduler.diagnostics()["downloads"]["msg_seviri"]["last_attempt_at"]
+
+    state.last_sensing = datetime.now(timezone.utc) - timedelta(minutes=29)
+    state = scheduler._downloads.setdefault(
+        "mtg_fci",
+        type(state)(
+            created_at=datetime.now(timezone.utc) - timedelta(minutes=29),
+            last_sensing=datetime.now(timezone.utc) - timedelta(minutes=29),
+        ),
+    )
+    fci = scheduler.download_status()["mtg_fci"]
+    assert fci["stale"] is False
+    assert fci["stale_after_seconds"] == 30 * 60
+    state.last_sensing = datetime.now(timezone.utc) - timedelta(minutes=31)
+    assert scheduler.download_status()["mtg_fci"]["stale"] is True
+
+
+def test_scheduler_restores_last_sensing_from_local_frames(tmp_path):
+    store = ConfigStore(tmp_path / "config.yaml")
+    buffers = BufferManager(tmp_path / "frames")
+    frame_time = datetime.now(timezone.utc) - timedelta(minutes=4)
+    buffers.get("wien", 10, 500).add_frame(
+        b"frame", timestamp=frame_time, source="msg_seviri", composite="natural_color",
+    )
+    scheduler = RenderScheduler(store, buffers, StatusStore())
+    scheduler._reschedule()
+    assert scheduler._downloads["msg_seviri"].last_sensing == frame_time
 
 
 def test_render_subprocess_retries_once_after_crash(monkeypatch):

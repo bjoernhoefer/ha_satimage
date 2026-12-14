@@ -661,6 +661,27 @@ def test_sources_cycle_on_mobile(mobile_page, live_server):
     assert width <= 390
 
 
+@pytest.mark.parametrize("phone", [False, True])
+def test_sources_show_stale_data_warning(page, mobile_page, live_server, phone):
+    def stale(response_route):
+        response = response_route.fetch()
+        body = response.json()
+        body["downloads"]["msg_seviri"].update({
+            "stale": True,
+            "health": "stale",
+            "data_age_seconds": 21 * 60,
+            "stale_reason": "No source progress",
+        })
+        response_route.fulfill(response=response, json=body)
+
+    view = mobile_page if phone else page
+    view.route("**/api/sources", stale)
+    view.goto(live_server.url + "/#sec-sources")
+    warning = view.get_by_test_id("source-stale-msg_seviri")
+    expect(warning).to_be_visible()
+    expect(warning).to_contain_text("Data stale")
+
+
 def test_toggle_source_and_region_warning(ui, live_server):
     expect(ui.get_by_test_id("region-warning-wien")).to_be_hidden()
     ui.get_by_test_id("source-enabled-dummy").uncheck()

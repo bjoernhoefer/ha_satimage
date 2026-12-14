@@ -710,6 +710,13 @@
       return el("div", { class: "badge " + (window_.active ? "warn" : ""),
         "data-testid": "source-maintenance-" + entry.id, text });
     }
+    function staleInfo(entry) {
+      const info = (sourcesState.downloads || {})[entry.id];
+      if (!info || !info.stale) return "";
+      const age = Math.round(info.data_age_seconds / 60);
+      return el("div", { class: "badge err", "data-testid": "source-stale-" + entry.id,
+        text: "Data stale: no source progress for " + age + " min" });
+    }
     let jsonDirty = false;
 
     function renderSources() {
@@ -737,6 +744,7 @@
             ((sourcesState.downloads || {})[entry.id] || {}).last_error
               ? el("div", { class: "badge err", "data-testid": "source-download-error-" + entry.id,
                   text: "Download: " + sourcesState.downloads[entry.id].last_error }) : "",
+            staleInfo(entry),
             maintenanceInfo(entry)),
           el("td", { class: "hide-mobile" }, el("code", { text: entry.driver }),
             PLACEHOLDER_DRIVERS.includes(entry.driver) ? el("span", { class: "badge warn", text: "placeholder" }) : ""),

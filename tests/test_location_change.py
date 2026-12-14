@@ -144,6 +144,10 @@ def _png(size=(lc.MAP_WIDTH, lc.MAP_HEIGHT)) -> bytes:
 def test_satellite_map_renders_lonlat_europe_from_latest_product(tmp_path, monkeypatch):
     cache = _Cache(_Product(tmp_path / "product.nat"))
     monkeypatch.setattr("ha_satimage.sources._product_cache", lambda: cache)
+    monkeypatch.setattr(
+        "ha_satimage.sources.MsgSeviriSource.fetch_bounded",
+        lambda self, entry, config: cache.latest(entry.collection, config.eumetsat, ".nat"),
+    )
     requests = []
 
     def fake_render(request, *args, **kwargs):
@@ -174,13 +178,10 @@ def test_satellite_map_renders_lonlat_europe_from_latest_product(tmp_path, monke
 
 
 def test_satellite_map_error_is_reported(tmp_path, monkeypatch):
-    from ha_satimage.sources.eumetsat import DataStoreError
+    def fail(self, entry, config):
+        raise RenderError("no credentials")
 
-    class FailingCache(_Cache):
-        def latest(self, *args):
-            raise DataStoreError("no credentials")
-
-    monkeypatch.setattr("ha_satimage.sources._product_cache", lambda: FailingCache(None))
+    monkeypatch.setattr("ha_satimage.sources.MsgSeviriSource.fetch_bounded", fail)
     satellite = lc.SatelliteMap(tmp_path / "map")
     with pytest.raises(RenderError, match="no credentials"):
         satellite.render(default_config())

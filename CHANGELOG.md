@@ -3,6 +3,17 @@
 All notable changes to this project are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/).
 
+## [1.14.2] — 2026-12-14
+
+### Fixed
+
+- EUMETSAT downloads now run in a killable child process with bounded socket
+  timeouts and retries, so a stalled request cannot occupy a scheduler worker
+  indefinitely or prevent later attempts. Overlapping runs for one source
+  are skipped, local product metadata survives restarts, and stale data is
+  reported through the existing source diagnostics and UI while scheduled
+  maintenance remains exempt.
+
 ## [1.14.1] — 2026-11-24
 
 ### Fixed
