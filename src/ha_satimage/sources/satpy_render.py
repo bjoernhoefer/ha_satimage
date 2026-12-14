@@ -13,6 +13,7 @@ import math
 import multiprocessing
 import os
 import signal
+import subprocess
 import threading
 import time
 import warnings
@@ -372,15 +373,25 @@ def memory_budget_bytes(environ=None, root: Path | None = None) -> int | None:
 
 
 def process_rss(pid: int) -> int | None:
-    """Resident memory of a process in bytes (Linux ``/proc``), else None."""
+    """Resident memory of a process in bytes."""
     try:
         with open(f"/proc/{pid}/status", encoding="ascii") as status:
             for line in status:
                 if line.startswith("VmRSS:"):
                     return int(line.split()[1]) * 1024
     except (OSError, ValueError, IndexError):
+        pass
+    try:
+        result = subprocess.run(
+            ["ps", "-o", "rss=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=1,
+            check=False,
+        )
+        return int(result.stdout.strip()) * 1024 if result.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
-    return None
 
 
 class RenderStats:

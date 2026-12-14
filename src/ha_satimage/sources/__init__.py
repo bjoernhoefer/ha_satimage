@@ -63,6 +63,25 @@ class Source(ABC):
         """
         raise NotImplementedError
 
+    def fetch_bounded(
+        self,
+        entry: "SourceDefinition",
+        config: AppConfig,
+        timeout: float | None = None,
+    ) -> datetime:
+        """Fetch in a killable process so a stuck request cannot own a worker."""
+        from ha_satimage.sources.download import (
+            DOWNLOAD_TIMEOUT_SECONDS,
+            fetch_in_subprocess,
+        )
+
+        return fetch_in_subprocess(
+            self.name,
+            entry,
+            config,
+            DOWNLOAD_TIMEOUT_SECONDS if timeout is None else timeout,
+        )
+
     @abstractmethod
     def render(
         self,
@@ -154,9 +173,12 @@ class MsgSeviriSource(Source):
         )
 
         collection = config.sources.collection_for(region.source)
-        # Normally the download job has just fetched the product; only download
-        # it here if there is no local product (e.g. right after startup).
-        product = _product_cache().cached(collection) or self._download(collection, config)
+        product = _product_cache().cached(collection)
+        if product is None:
+            raise RenderError(
+                f"No locally downloaded product for {region.source}; "
+                "wait for the next source download cycle"
+            )
         if last_sensing is not None and product.sensing_end <= last_sensing:
             raise NoNewData(f"{product.product_id} already rendered")
 
@@ -332,7 +354,12 @@ class MtgFciSource(Source):
             (s for s in get_archive(archive_root(config)).slots(collection)[:1]
              if needed and needed <= set(s.chunk_files())),
             None,
-        ) or sync_fci_archive(config, collection)
+        )
+        if slot is None:
+            raise RenderError(
+                f"No complete local FCI slot for {region.name}; "
+                "wait for the next source download cycle"
+            )
         if last_sensing is not None and slot.sensing_end <= last_sensing:
             raise NoNewData(f"{slot.product_id} already rendered")
         return render_fci_slot(slot, region, region.composite, collection)

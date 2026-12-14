@@ -215,6 +215,11 @@ def test_cleared_raw_scan_is_no_new_data_not_a_download_error(tmp_path, monkeypa
     install_fake_eumdac(monkeypatch, [product])
     get_archive(sources.archive_root(store.get())).clear(SENSING)
     scheduler = RenderScheduler(store, BufferManager(tmp_path / "frames"), StatusStore())
+    monkeypatch.setattr(
+        scheduler,
+        "_fetch_capture",
+        lambda entry, config: sources.get_source(entry.driver).fetch(entry, config),
+    )
     assert scheduler.download("mtg_fci") is False
     assert scheduler.download_status()["mtg_fci"]["last_error"] is None
     assert product.opened == []
@@ -310,6 +315,7 @@ def test_mtg_fci_renders_only_region_chunks(tmp_path, monkeypatch):
     config = _fci_config(tmp_path)
     region = config.region("wien")
     region.composite = "natural_color_hrv_with_night_ir"  # SEVIRI name -> FCI counterpart
+    MtgFciSource().fetch(config.sources.get("mtg_fci"), config)
 
     frame = MtgFciSource().render(region, config)
     assert frame.png == b"PNG"

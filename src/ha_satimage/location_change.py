@@ -197,7 +197,16 @@ class SatelliteMap:
                 raise RenderError("No MSG SEVIRI source in the catalog")
             collection = config.sources.collection_for(entry.id)
             source = MsgSeviriSource()
-            product = _product_cache().cached(collection) or source._download(collection, config)
+            product = _product_cache().cached(collection)
+            if product is None:
+                capture = source.fetch_bounded(entry, config)
+                product = (
+                    capture
+                    if hasattr(capture, "path")
+                    else _product_cache().cached(collection)
+                )
+            if product is None:
+                raise RenderError("Downloaded product is not available locally")
             lat = (EUROPE_EXTENT[1] + EUROPE_EXTENT[3]) / 2
             lon = (EUROPE_EXTENT[0] + EUROPE_EXTENT[2]) / 2
             request = RenderRequest(

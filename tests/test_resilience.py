@@ -114,6 +114,41 @@ def test_timeout_kills_the_child_without_retry(child):
     assert satpy_render.STATS.active == 0
 
 
+def test_hung_download_is_killed_without_leaking_scheduler_slot(monkeypatch):
+    from ha_satimage.sources import download
+
+    monkeypatch.setenv("HA_SATIMAGE_DOWNLOAD_START_METHOD", "fork")
+
+    def worker(driver, entry, config, connection):
+        time.sleep(30)
+
+    monkeypatch.setattr(download, "_worker", worker)
+    started = time.monotonic()
+    with pytest.raises(RenderError, match="timed out after 1s"):
+        download.fetch_in_subprocess("msg_seviri", object(), object(), timeout=1)
+    assert time.monotonic() - started < 8
+
+
+def test_eumdac_requests_have_socket_timeout_and_bounded_retries(monkeypatch):
+    from ha_satimage.sources import download
+
+    calls = []
+    request = type("RequestModule", (), {})()
+
+    def original(method, url, **kwargs):
+        calls.append((method, url, kwargs))
+        return "response"
+
+    request._request = original
+    monkeypatch.setitem(sys.modules, "eumdac", type("Eumdac", (), {"request": request}))
+    download._bound_eumdac_requests()
+
+    assert request._request("get", "https://example.invalid") == "response"
+    [(_, _, kwargs)] = calls
+    assert kwargs["timeout"] == (15, 60)
+    assert kwargs["max_retries"] == 2
+
+
 def test_memory_budget_stops_the_child(child, monkeypatch):
     child(_worker_sleep)
     monkeypatch.setenv("HA_SATIMAGE_RENDER_MEMORY_MB", "1")

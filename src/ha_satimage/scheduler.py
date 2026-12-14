@@ -99,6 +99,8 @@ STORAGE_JOB_ID = "storage-health"
 STORAGE_CHECK_INTERVAL = timedelta(minutes=5)
 # Download errors: first retry after min(cycle, ERROR_RETRY), doubling up to this.
 MAX_ERROR_RETRY = timedelta(hours=1)
+STALE_MIN = timedelta(minutes=15)
+STALE_MAX = timedelta(minutes=30)
 # Archive renders run in their own executor so they never occupy the
 # threads of the preview renders and downloads.
 ARCHIVE_EXECUTOR = "archive"
@@ -134,12 +136,18 @@ class DownloadState:
     """Cycle state of a source (in memory only)."""
 
     due: datetime = field(default_factory=lambda: datetime.min.replace(tzinfo=timezone.utc))
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     last_sensing: datetime | None = None
     last_check_at: datetime | None = None
     last_new_at: datetime | None = None
     next_expected: datetime | None = None
     last_error: str | None = None
+    last_error_at: datetime | None = None
     consecutive_errors: int = 0
+    running_since: datetime | None = None
+    last_attempt_at: datetime | None = None
+    last_finished_at: datetime | None = None
+    stale_reported_at: datetime | None = None
     # Active maintenance window (no Data Store queries meanwhile).
     maintenance: Window | None = None
     # Hourly verification query during maintenance.
@@ -201,6 +209,7 @@ class RenderScheduler:
         self._signatures: dict[str, tuple[int, str]] = {}
         self._downloads: dict[str, DownloadState] = {}
         self._download_lock = threading.Lock()
+        self._download_guards: dict[str, threading.Lock] = {}
         # Source -> lock of its running FCI archive run (one at a time).
         self._archive_locks: dict[str, threading.Lock] = {}
         self._job_counter = itertools.count()
@@ -262,6 +271,25 @@ class RenderScheduler:
 
         with self._queue_lock:
             queued = sorted(self._render_queued)
+        config = self._config_store.get()
+        downloads = {}
+        for source_id, state in self._downloads.items():
+            entry = config.sources.get(source_id)
+            downloads[source_id] = {
+                "consecutive_errors": state.consecutive_errors,
+                "last_error": state.last_error,
+                "last_error_at": _iso(state.last_error_at),
+                "last_sensing": _iso(state.last_sensing),
+                "last_check_at": _iso(state.last_check_at),
+                "running_since": _iso(state.running_since),
+                "last_attempt_at": _iso(state.last_attempt_at),
+                "last_finished_at": _iso(state.last_finished_at),
+                "due": _iso(state.due),
+                **(
+                    self._source_health(config, entry, state)
+                    if entry is not None else {}
+                ),
+            }
         return {
             "render": STATS.snapshot(),
             "render_queue": queued,
@@ -273,14 +301,7 @@ class RenderScheduler:
                 "checked_at": _iso(self._storage_checked_at),
                 "paths": self._storage_reports,
             },
-            "downloads": {
-                source_id: {
-                    "consecutive_errors": state.consecutive_errors,
-                    "last_error": state.last_error,
-                    "due": _iso(state.due),
-                }
-                for source_id, state in self._downloads.items()
-            },
+            "downloads": downloads,
         }
 
     @contextmanager
@@ -357,7 +378,9 @@ class RenderScheduler:
 
         download_ids = self.download_sources(config)
         for source_id in download_ids:
-            self._downloads.setdefault(source_id, DownloadState())
+            entry = config.sources.get(source_id)
+            if entry is not None:
+                self._download_state(config, entry)
             self._scheduler.add_job(
                 self._tick_download,
                 "interval",
@@ -481,7 +504,7 @@ class RenderScheduler:
         state.next_probe_at = now + MAINTENANCE_PROBE_INTERVAL
         state.last_probe_at = now
         try:
-            sensing = get_source(entry.driver).fetch(entry, config)
+            sensing = self._fetch_capture(entry, config)
         except Exception as exc:
             state.last_probe_result = "down"
             logger.info(
@@ -516,6 +539,7 @@ class RenderScheduler:
         cycle = timedelta(minutes=config.sources.cycle_for(entry.id))
         state.last_check_at = now
         state.last_error = None
+        state.last_error_at = None
         state.next_expected = window.end
         # Re-check at the cycle (cheap, no network) in case the schedule changes.
         due = min(window.end, now + cycle)
@@ -538,8 +562,71 @@ class RenderScheduler:
             self._queue_render(name)
 
     # -- Download --------------------------------------------------------------
+    def _restore_last_sensing(
+        self, config: AppConfig, entry: SourceDefinition
+    ) -> datetime | None:
+        """Recover the most recent local capture after a process restart."""
+        recent: list[datetime] = []
+        for region in config.regions:
+            if region.source != entry.id:
+                continue
+            buffer = self._buffers.get(
+                region.name, config.max_frames_for(region), config.history.max_storage_mb
+            )
+            latest = buffer.latest()
+            if latest is None or latest.composite == MAINTENANCE_COMPOSITE:
+                continue
+            parsed = _parse_timestamp(latest.created_at)
+            if parsed is not None:
+                recent.append(parsed)
+        if entry.driver == "msg_seviri" and entry.collection:
+            from ha_satimage.sources import _product_cache
+
+            product = _product_cache().cached(entry.collection)
+            if product is not None:
+                recent.append(product.sensing_end)
+        elif entry.driver == "mtg_fci":
+            from ha_satimage.config import DEFAULT_FCI_COLLECTION
+            from ha_satimage.sources.fci_archive import get_archive
+
+            slots = get_archive(archive_root(config)).slots(
+                entry.collection or DEFAULT_FCI_COLLECTION
+            )
+            if slots:
+                recent.append(slots[0].sensing_end)
+        return max(recent) if recent else None
+
+    def _download_state(
+        self, config: AppConfig, entry: SourceDefinition
+    ) -> DownloadState:
+        state = self._downloads.get(entry.id)
+        if state is None:
+            state = DownloadState()
+            state.last_sensing = self._restore_last_sensing(config, entry)
+            state.last_new_at = state.last_sensing
+            self._downloads[entry.id] = state
+        return state
+
+    def _fetch_capture(self, entry: SourceDefinition, config: AppConfig):
+        state = self._downloads.setdefault(entry.id, DownloadState())
+        started = datetime.now(timezone.utc)
+        state.last_attempt_at = started
+        state.running_since = started
+        try:
+            source = get_source(entry.driver)
+            fetch = getattr(source, "fetch_bounded", None)
+            capture = fetch(entry, config) if fetch is not None else source.fetch(entry, config)
+            return getattr(capture, "sensing_end", capture)
+        finally:
+            state.last_finished_at = datetime.now(timezone.utc)
+            state.running_since = None
+
     def _tick_download(self, source_id: str) -> None:
-        state = self._downloads.setdefault(source_id, DownloadState())
+        config = self._config_store.get()
+        entry = config.sources.get(source_id)
+        if entry is None:
+            return
+        state = self._download_state(config, entry)
         if datetime.now(timezone.utc) < state.due:
             return
         self.download(source_id)
@@ -549,12 +636,22 @@ class RenderScheduler:
 
         Returns ``True`` if a new capture is available.
         """
+        with self._download_lock:
+            guard = self._download_guards.setdefault(source_id, threading.Lock())
+        if not guard.acquire(blocking=False):
+            logger.info("Download %s already running - overlapping run skipped", source_id)
+            return False
+        try:
+            return self._download_source(source_id)
+        finally:
+            guard.release()
+
+    def _download_source(self, source_id: str) -> bool:
         config = self._config_store.get()
         entry = config.sources.get(source_id)
         if entry is None or not entry.enabled or not self._downloads_for(entry.driver):
             return False
-        with self._download_lock:
-            state = self._downloads.setdefault(source_id, DownloadState())
+        state = self._download_state(config, entry)
         if self._storage_problem is not None:
             logger.debug("Download %s paused: storage problem", source_id)
             state.due = datetime.now(timezone.utc) + RETRY_INTERVAL
@@ -575,10 +672,11 @@ class RenderScheduler:
         checked = datetime.now(timezone.utc)
         state.last_check_at = checked
         try:
-            sensing = probed or get_source(entry.driver).fetch(entry, config)
+            sensing = probed or self._fetch_capture(entry, config)
         except NoNewData as exc:
             logger.info("Download %s: %s", source_id, exc)
             state.last_error = None
+            state.last_error_at = None
             state.due = checked + RETRY_INTERVAL
             return False
         except Exception as exc:
@@ -587,6 +685,7 @@ class RenderScheduler:
             else:  # pragma: no cover - defensive
                 logger.exception("Download %s: unexpected error", source_id)
             state.last_error = str(exc)
+            state.last_error_at = datetime.now(timezone.utc)
             state.consecutive_errors += 1
             delay = min(
                 min(cycle, ERROR_RETRY) * 2 ** min(state.consecutive_errors - 1, 10),
@@ -602,6 +701,7 @@ class RenderScheduler:
         if sensing.tzinfo is None:
             sensing = sensing.replace(tzinfo=timezone.utc)
         state.last_error = None
+        state.last_error_at = None
         state.consecutive_errors = 0
         new = state.last_sensing is None or sensing > state.last_sensing
         if new:
@@ -618,6 +718,7 @@ class RenderScheduler:
             due = now + cycle  # data stream stalled: don't poll every minute
         state.due = max(due, now + MIN_GAP)
         state.next_expected = expected
+        self._source_health(config, entry, state)
         if new:
             regions = [
                 r.name for r in config.regions
@@ -640,26 +741,95 @@ class RenderScheduler:
 
     def download_status(self) -> dict[str, dict]:
         config = self._config_store.get()
-        active = set(self.download_sources(config))
+        active_ids = set(self.download_sources(config))
         result = {}
         for entry in config.sources.catalog:
             state = self._downloads.get(entry.id)
+            health = self._source_health(config, entry, state)
+            active = entry.id in active_ids
             result[entry.id] = {
                 "cycle_minutes": config.sources.cycle_for(entry.id),
                 "cycle_auto": entry.cycle_minutes is None,
                 "downloads": self._downloads_for(entry.driver),
-                "active": entry.id in active,
+                "active": active,
                 "last_sensing": _iso(state.last_sensing) if state else None,
                 "last_check_at": _iso(state.last_check_at) if state else None,
-                "next_check_at": _iso(state.due) if state and entry.id in active
+                "next_check_at": _iso(state.due) if state and active
                 and state.last_check_at else None,
                 "next_expected": _iso(state.next_expected) if state else None,
                 "latency_seconds": int(state.latency().total_seconds())
                 if state and state.latencies else None,
                 "last_error": state.last_error if state else None,
+                "last_error_at": _iso(state.last_error_at) if state else None,
+                "running_since": _iso(state.running_since) if state else None,
+                "last_attempt_at": _iso(state.last_attempt_at) if state else None,
+                "last_finished_at": _iso(state.last_finished_at) if state else None,
+                **health,
                 "maintenance": self._maintenance_info(config, entry),
             }
         return result
+
+    @staticmethod
+    def _stale_after(cycle: timedelta) -> timedelta:
+        return max(STALE_MIN, min(cycle * 3, STALE_MAX))
+
+    def _source_health(
+        self,
+        config: AppConfig,
+        entry: SourceDefinition,
+        state: DownloadState | None,
+    ) -> dict:
+        now = datetime.now(timezone.utc)
+        if state is None or not self._downloads_for(entry.driver):
+            return {
+                "health": "inactive",
+                "stale": False,
+                "stale_after_seconds": None,
+                "data_age_seconds": None,
+                "stale_reason": None,
+            }
+        active = entry.id in set(self.download_sources(config))
+        cycle = timedelta(minutes=config.sources.cycle_for(entry.id))
+        stale_after = self._stale_after(cycle)
+        baseline = state.last_sensing or state.created_at
+        age = now - baseline
+        maintenance = self._maintenance_info(config, entry)
+        under_maintenance = bool(maintenance and maintenance["active"])
+        stale = active and not under_maintenance and age > stale_after
+        if not active:
+            health = "inactive"
+        elif under_maintenance:
+            health = "maintenance"
+        elif stale:
+            health = "stale"
+        elif state.last_error:
+            health = "error"
+        elif state.running_since is not None:
+            health = "running"
+        else:
+            health = "ok"
+        reason = None
+        if stale:
+            progress = state.last_sensing or state.last_new_at or baseline
+            reason = (
+                f"No source progress for {int(age.total_seconds())}s "
+                f"(limit {int(stale_after.total_seconds())}s); "
+                f"last capture/check {progress.isoformat()}"
+            )
+            if state.stale_reported_at is None:
+                logger.error("Source %s data is stale: %s; last error: %s",
+                             entry.id, reason, state.last_error or "none")
+                state.stale_reported_at = now
+        elif state.stale_reported_at is not None:
+            logger.info("Source %s data freshness recovered: %s", entry.id, health)
+            state.stale_reported_at = None
+        return {
+            "health": health,
+            "stale": stale,
+            "stale_after_seconds": int(stale_after.total_seconds()),
+            "data_age_seconds": int(max(age.total_seconds(), 0)),
+            "stale_reason": reason,
+        }
 
     def _maintenance_info(self, config: AppConfig, entry: SourceDefinition) -> dict | None:
         """Active or next maintenance window of the source (no fetch)."""
@@ -946,7 +1116,7 @@ class RenderScheduler:
                 return
             if allow_disabled:
                 try:
-                    sensing = get_source(entry.driver).fetch(entry, config)
+                    sensing = self._fetch_capture(entry, config)
                 except Exception as exc:
                     logger.error("Archive refresh %s could not fetch a capture: %s", source_id, exc)
                     return

@@ -192,9 +192,12 @@ def test_scheduler_pauses_queries_and_shows_maintenance_frame(tmp_path, monkeypa
     assert source.fetches == 0
     assert sorted(queued) == ["europe", "mallorca", "wien"]
     state = scheduler._downloads["msg_seviri"]
+    state.created_at = datetime.now(UTC) - timedelta(hours=2)
+    state.last_sensing = datetime.now(UTC) - timedelta(hours=2)
     assert state.last_error is None
     assert state.due <= now + timedelta(hours=2)
     status = scheduler.download_status()["msg_seviri"]
+    assert status["stale"] is False and status["health"] == "maintenance"
     assert status["maintenance"]["active"] is True
     assert status["maintenance"]["end"] == (now + timedelta(hours=2)).isoformat()
 
